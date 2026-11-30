@@ -81,6 +81,16 @@ Two options, both off by default, for Macs with Apple silicon (they change nothi
   `fflas-ffpack/fflas/fflas_sme/fflas_sme.h`. (The matrix products already run on the SME units when the BLAS is
   Accelerate.)
 
+Without either option, two changes to the additions (`fadd`, `fsub`, `faddin`, `fsubin`) apply:
+
+- on any machine where the SIMD layer has no kernels (no SSE4.1, as on Arm), a unit-stride addition over a
+  domain without reduction, such as the Winograd recursion's, is a loop that the compiler vectorises (NEON on
+  Arm) instead of an element-by-element loop over strides;
+- on Apple platforms, a matrix addition of at least 1 MB splits its rows over the performance cores (Grand
+  Central Dispatch): the recursion runs its additions between the products, while the BLAS's threads are idle.
+  `FFLAS_ADD_THREADS=T` sets the number of threads, and `FFLAS_ADD_THREADS=1` switches it off. Inside an OpenMP
+  parallel region the rows are done in order, as before.
+
 With Accelerate, whose BLAS is multi-threaded on its own, run `./configure --with-blas-libs="-framework Accelerate"
 --enable-metal --enable-sme`.
 

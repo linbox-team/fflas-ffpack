@@ -50,9 +50,123 @@ namespace FFLAS {
 #endif // SIMD_INT
 #endif // __FFLASFFPACK_HAVE_SSE4_1_INSTRUCTIONS
 
+    namespace details {
+
+        /* Elementwise C = A + B or A - B over unit-stride vectors, written so that the
+         * compiler vectorises them (NEON on Arm, where the SIMD layer above has no
+         * kernels).  C either is A, is B, or overlaps neither: the cases fadd, faddin,
+         * fsub and fsubin produce. */
+        template <bool ADD, class E>
+        inline void addsub_out (const size_t N, const E * __restrict A, const E * __restrict B, E * __restrict C)
+        {
+            if (ADD) for (size_t i = 0; i < N; i++) C[i] = A[i] + B[i];
+            else     for (size_t i = 0; i < N; i++) C[i] = A[i] - B[i];
+        }
+        template <bool ADD, class E>
+        inline void addsub_inA (const size_t N, E * __restrict C, const E * __restrict B)
+        {
+            if (ADD) for (size_t i = 0; i < N; i++) C[i] = C[i] + B[i];
+            else     for (size_t i = 0; i < N; i++) C[i] = C[i] - B[i];
+        }
+        template <bool ADD, class E>
+        inline void addsub_inB (const size_t N, const E * __restrict A, E * __restrict C)
+        {
+            if (ADD) for (size_t i = 0; i < N; i++) C[i] = A[i] + C[i];
+            else     for (size_t i = 0; i < N; i++) C[i] = A[i] - C[i];
+        }
+        template <bool ADD, class E>
+        inline void addsub_unit (const size_t N, const E * A, const E * B, E * C)
+        {
+            if (C == A)      addsub_inA<ADD> (N, C, B);
+            else if (C == B) addsub_inB<ADD> (N, A, C);
+            else             addsub_out<ADD> (N, A, B, C);
+        }
+        // only for machine numbers; false: the caller keeps its own loop
+        template <bool ADD, class E>
+        inline bool addsub_unit_if (const size_t N, const E * A, const E * B, E * C, std::true_type)
+        {
+            addsub_unit<ADD> (N, A, B, C);
+            return true;
+        }
+        template <bool ADD, class CPtr, class Ptr>
+        inline bool addsub_unit_if (const size_t, CPtr, CPtr, Ptr, std::false_type) { return false; }
+
+    } // details
+
 } // FFLAS
 
 #include "fflas_fadd.inl"
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#endif
+#ifdef __FFLASFFPACK_USE_OPENMP
+#include <omp.h>
+#endif
+#include <cstdlib>
+
+namespace FFLAS { namespace details {
+
+    /* The rows of a matrix addition, split over threads (Apple platforms, Grand Central
+     * Dispatch).  The Winograd recursion runs its additions between the products, while
+     * the BLAS's threads are idle; on one core they reach about 70 to 125 GB/s, with
+     * several close to the memory's 200.  A pass is split when it holds at least 1 MB and
+     * twice as many rows as threads.  Threads: the performance cores, or
+     * FFLAS_ADD_THREADS from the environment (1 switches it off).  Inside an OpenMP
+     * parallel region, and on other platforms, the rows are done in order as before. */
+    inline size_t fadd_threads ()
+    {
+#if defined(__APPLE__)
+        static const size_t t = [] () {
+            const char * e = std::getenv ("FFLAS_ADD_THREADS");
+            if (e) { long v = std::atol (e); return (size_t) (v < 1 ? 1 : v); }
+            int n = 0; size_t len = sizeof (n);
+            if (sysctlbyname ("hw.perflevel0.physicalcpu", &n, &len, nullptr, 0) != 0 || n < 1) {
+                len = sizeof (n);
+                if (sysctlbyname ("hw.physicalcpu", &n, &len, nullptr, 0) != 0 || n < 1) n = 1;
+            }
+            return (size_t) n;
+        } ();
+        return t;
+#else
+        return 1;
+#endif
+    }
+
+    template <class Rows>
+    struct fadd_rows_ctx { size_t M, T; const Rows * rows; };
+
+    template <class Rows>
+    inline void fadd_rows_part (void * ctx, size_t t)
+    {
+        const fadd_rows_ctx<Rows> * c = (const fadd_rows_ctx<Rows> *) ctx;
+        const size_t lo = c->M * t / c->T, hi = c->M * (t + 1) / c->T;
+        if (lo < hi) (*c->rows) (lo, hi);
+    }
+
+    /* rows(r0, r1) does rows [r0, r1) of an M x N pass over elements of `esize` bytes */
+    template <class Rows>
+    inline void fadd_rows (const size_t M, const size_t N, const size_t esize, const Rows & rows)
+    {
+#if defined(__APPLE__)
+        const size_t T = fadd_threads ();
+        bool split = T > 1 && M >= 2 * T && M * N * esize >= ((size_t) 1 << 20);
+#ifdef __FFLASFFPACK_USE_OPENMP
+        split = split && !omp_in_parallel ();
+#endif
+        if (split) {
+            fadd_rows_ctx<Rows> c { M, T, &rows };
+            dispatch_apply_f (T, dispatch_get_global_queue (QOS_CLASS_USER_INTERACTIVE, 0), &c, fadd_rows_part<Rows>);
+            return;
+        }
+#else
+        (void) N; (void) esize;
+#endif
+        rows (0, M);
+    }
+
+} } // FFLAS::details
 
 namespace FFLAS {
 
@@ -220,12 +334,12 @@ namespace FFLAS {
           typename Field::ConstElement_ptr B, const size_t ldb,
           typename Field::Element_ptr C, const size_t ldc)
     {
-        if (N == lda && N == ldb && N == ldc)
-            return fadd(F,M*N,A,1,B,1,C,1);
-        typename Field::ConstElement_ptr Ai = A, Bi = B;
-        typename Field::Element_ptr Ci = C;
-        for (; Ai < A+M*lda; Ai+=lda, Bi+=ldb, Ci+=ldc)
-            fadd(F,N,Ai,1,Bi,1,Ci,1);
+        details::fadd_rows (M, N, sizeof (typename Field::Element), [&] (size_t r0, size_t r1) {
+            if (N == lda && N == ldb && N == ldc)
+                return fadd(F,(r1-r0)*N,A+r0*N,1,B+r0*N,1,C+r0*N,1);
+            for (size_t r = r0; r < r1; r++)
+                fadd(F,N,A+r*lda,1,B+r*ldb,1,C+r*ldc,1);
+        });
     }
 
     template <class Field>
@@ -235,12 +349,12 @@ namespace FFLAS {
           typename Field::ConstElement_ptr B, const size_t ldb,
           typename Field::Element_ptr C, const size_t ldc)
     {
-        if (N == lda && N == ldb && N == ldc)
-            return fsub(F,M*N,A,1,B,1,C,1);
-        typename Field::ConstElement_ptr Ai = A, Bi = B;
-        typename Field::Element_ptr Ci = C;
-        for (; Ai < A+M*lda; Ai+=lda, Bi+=ldb, Ci+=ldc)
-            fsub(F,N,Ai,1,Bi,1,Ci,1);
+        details::fadd_rows (M, N, sizeof (typename Field::Element), [&] (size_t r0, size_t r1) {
+            if (N == lda && N == ldb && N == ldc)
+                return fsub(F,(r1-r0)*N,A+r0*N,1,B+r0*N,1,C+r0*N,1);
+            for (size_t r = r0; r < r1; r++)
+                fsub(F,N,A+r*lda,1,B+r*ldb,1,C+r*ldc,1);
+        });
     }
 
     template <class Field>
@@ -249,12 +363,12 @@ namespace FFLAS {
             typename Field::ConstElement_ptr B, const size_t ldb,
             typename Field::Element_ptr C, const size_t ldc)
     {
-        if (N == ldb && N == ldc)
-            return faddin(F,M*N,B,1,C,1);
-        const typename Field::Element  *Bi = B;
-        typename Field::Element_ptr Ci = C;
-        for (; Bi < B+M*ldb;  Bi+=ldb, Ci+=ldc)
-            faddin(F,N,Bi,1,Ci,1);
+        details::fadd_rows (M, N, sizeof (typename Field::Element), [&] (size_t r0, size_t r1) {
+            if (N == ldb && N == ldc)
+                return faddin(F,(r1-r0)*N,B+r0*N,1,C+r0*N,1);
+            for (size_t r = r0; r < r1; r++)
+                faddin(F,N,B+r*ldb,1,C+r*ldc,1);
+        });
     }
 
     template <class Field>
@@ -283,12 +397,12 @@ namespace FFLAS {
             typename Field::ConstElement_ptr B, const size_t ldb,
             typename Field::Element_ptr C, const size_t ldc)
     {
-        if (N == ldb && N == ldc)
-            return fsubin(F,M*N,B,1,C,1);
-        typename Field::ConstElement_ptr Bi = B;
-        typename Field::Element_ptr Ci = C;
-        for (; Bi < B+M*ldb;  Bi+=ldb, Ci+=ldc)
-            fsubin(F,N,Bi,1,Ci,1);
+        details::fadd_rows (M, N, sizeof (typename Field::Element), [&] (size_t r0, size_t r1) {
+            if (N == ldb && N == ldc)
+                return fsubin(F,(r1-r0)*N,B+r0*N,1,C+r0*N,1);
+            for (size_t r = r0; r < r1; r++)
+                fsubin(F,N,B+r*ldb,1,C+r*ldc,1);
+        });
     }
 
 
